@@ -378,6 +378,8 @@
             r = { codigo, estado, url: estado === "no_esta" ? "" : "https://www.cindymayorista.com.ar/demo/" + codigo.toLowerCase() + ".html", nombre: estado === "no_esta" ? "" : (a ? a.descripcion : codigo),
                   precio: estado === "no_esta" ? null : (codigo === "EJ-501" ? null : 1200 + (codigo.charCodeAt(codigo.length - 1) % 10) * 50) }; // EJ-501: la página no muestra precio
             if (a) Object.assign(a, { web_estado: r.estado, web_url: r.url, web_nombre: r.nombre, web_revisado_en: new Date().toISOString() });
+            // Odoo (demo): lo publicado tiene foto y está enlazado; lo que está solo por variantes existe pero sin foto; el resto no existe
+            r.odoo = { existe: estado !== "no_esta", con_foto: estado === "publicado", en_tn: estado === "publicado" };
             // DEMO103: la ficha trae descripción; se guarda solo si el artículo no tenía una (como la real)
             if (codigo === "DEMO103" && a) {
               if (!a.foto) { a.foto = true; r.foto_marcada = true; }

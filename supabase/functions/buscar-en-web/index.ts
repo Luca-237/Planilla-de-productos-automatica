@@ -20,8 +20,11 @@
 //
 //  De dónde lee: si la función tiene los secretos TIENDANUBE_TOKEN (clave "a medida" de SOLO LECTURA, permiso
 //  "Leer productos") y TIENDANUBE_STORE_ID, consulta la API de Tiendanube por SKU (rápido, sin scrapear). Sin
-//  esos secretos sigue leyendo la web de TiendaQuick como antes. En Tiendanube un producto cuenta como
-//  publicado solo si está visible (published).
+//  esos secretos lee la búsqueda pública de la tienda (https://www.cindymayorista.com.ar/search/?q=CODIGO; sin
+//  descripción, que la web arma con JavaScript). Un producto cuenta como publicado solo si está visible.
+//  Fotos en Odoo (opcional): con el secreto ODOO_API_KEY (y ODOO_URL si no es https://cindymayorista.odoo.com)
+//  se pregunta a Odoo, por todos los códigos juntos, si cada producto existe, si tiene imagen y si ya está enlazado
+//  a Tiendanube (resultado.odoo = { existe, con_foto, en_tn }). Si Odoo tiene imagen, se marca la casilla "Foto".
 //
 //  Criterio (el mismo que la skill descripciones-web-cindy):
 //    publicado       → en la búsqueda aparece un producto con ese código idéntico
@@ -43,7 +46,7 @@ const EN_PARALELO = 4;          // para no cargar la tienda
 const ESPERA_MAX_MS = 12000;
 const CODIGO_VALIDO = /^[A-Za-z0-9.\-]{1,40}$/;
 
-// ---------- Lectura de la tienda (TiendaQuick) ----------
+// ---------- Textos HTML ----------
 const ENTIDADES: Record<string, string> = {
   amp: "&", quot: '"', apos: "'", lt: "<", gt: ">", nbsp: " ",
   aacute: "á", eacute: "é", iacute: "í", oacute: "ó", uacute: "ú", ntilde: "ñ", uuml: "ü",
@@ -58,53 +61,13 @@ export function decodificar(texto: string): string {
     .replace(/&([a-zA-Z]+);/g, (m, e) => ENTIDADES[e] ?? m);
 }
 
-export type Producto = { codigo: string; nombre: string; url: string; imagen: string; precio: number | null };
-
-// "$&nbsp;1.200" (puntos de miles, coma decimal) -> 1200. El primer precio de la tarjeta, después del código.
-export function leerPrecio(texto: string): number | null {
-  const m = texto.replace(/^.*?C[óo]digo\s+[A-Za-z0-9.\-]+/, "").match(/\$\s*([0-9][0-9.]*(?:,[0-9]{1,2})?)/);
-  if (!m) return null;
-  const n = Number(m[1].replace(/\./g, "").replace(",", "."));
-  return Number.isFinite(n) && n > 0 ? n : null;
-}
-
-// Cada resultado de la búsqueda es un "product-listing-item" con
-// meta itemprop="name", link itemprop="url" y el texto "Código XXXX".
-export function leerResultados(html: string): Producto[] {
-  return html.split("product-listing-item").slice(1).map((p) => {
-    const texto = decodificar(p.replace(/<script[\s\S]*?<\/script>/g, "").replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ");
-    return {
-      codigo: (texto.match(/Código\s+([A-Za-z0-9.\-]+)/) || [])[1] || "",
-      nombre: decodificar((p.match(/itemprop="name" content="([^"]*)"/) || [])[1] || ""),
-      url: (p.match(/itemprop="url" href="([^"]*)"/) || [])[1] || "",
-      // la foto principal: <img ... src="mods/…/thumb_03_855338-1-1.jpg.webp" … itemprop="image">
-      imagen: (p.match(/<img[^>]*\ssrc="([^"]+)"[^>]*itemprop="image"/) || [])[1] || "",
-      precio: leerPrecio(texto),
-    };
-  }).filter((x) => x.codigo);
-}
-
-// ---------- Descripción de la ficha del producto ----------
-// La ficha trae la descripción en <div class="descripcionProducto" id="descProd">…</div>, con HTML libre:
-// "&bull; texto<br />", <p>, <ul><li> o tablas Etiqueta/Valor pegadas de una planilla de proveedor.
-// Se deja como las que cargan ellos: una línea por dato, cada una con "• ".
+// ---------- Descripción del producto ----------
+// La descripción viene en HTML libre (del campo description de Tiendanube): "&bull; texto<br />", <p>, <ul><li> o tablas
+// Etiqueta/Valor pegadas de una planilla de proveedor. Se deja como las que cargan ellos: una línea por dato, con "• ".
 const MAX_DESCRIPCION = 4000;
 const textoPlano = (h: string) => decodificar(h.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
 
-export function leerDescripcion(html: string): string {
-  const i = html.indexOf('id="descProd"');
-  if (i < 0) return "";
-  const ini = html.indexOf(">", i) + 1;
-  // el cierre es el </div> que equilibra los <div> de adentro
-  const re = /<(\/?)div\b[^>]*>/gi;
-  re.lastIndex = ini;
-  let prof = 1, fin = -1, m: RegExpExecArray | null;
-  while ((m = re.exec(html))) { prof += m[1] ? -1 : 1; if (prof === 0) { fin = m.index; break; } }
-  if (fin < 0) return "";
-  return limpiarDescripcion(html.slice(ini, fin));
-}
-
-// El HTML libre de una descripción (de la ficha de TiendaQuick o del campo description de Tiendanube) -> lista con "• "
+// El HTML libre de una descripción (campo description de Tiendanube) -> lista con "• "
 export function limpiarDescripcion(fragmento: string): string {
   let t = (fragmento || "").replace(/<!--[\s\S]*?-->/g, "").replace(/<(style|script)\b[\s\S]*?<\/\1>/gi, "");
   // Tablas Etiqueta (en negrita) / Valor -> "Etiqueta: valor"
@@ -127,43 +90,7 @@ export function limpiarDescripcion(fragmento: string): string {
   return juntas.map((l) => "• " + l).join("\n").slice(0, MAX_DESCRIPCION);
 }
 
-export async function bajarDescripcion(url: string, base: string): Promise<string> {
-  // Solo fichas de la propia tienda
-  if (!url.startsWith(base + "/")) return "";
-  const ctrl = new AbortController();
-  const corte = setTimeout(() => ctrl.abort(), ESPERA_MAX_MS);
-  try {
-    const r = await fetch(url, { signal: ctrl.signal, headers: { "User-Agent": "Cindy-Compras/1.0 (revision de catalogo)" } });
-    if (!r.ok) return "";
-    return leerDescripcion(new TextDecoder("iso-8859-1").decode(await r.arrayBuffer()));
-  } catch (_) { return ""; } finally { clearTimeout(corte); }
-}
-
 export type Resultado = { codigo: string; estado: "publicado" | "solo_variantes" | "no_esta"; url: string; nombre: string; imagen: string; precio: number | null };
-
-export function clasificar(codigo: string, productos: Producto[]): Resultado {
-  const buscado = codigo.toUpperCase();
-  const exacto = productos.find((p) => p.codigo.toUpperCase() === buscado);
-  if (exacto) return { codigo, estado: "publicado", url: exacto.url, nombre: exacto.nombre, imagen: exacto.imagen, precio: exacto.precio };
-  const variante = productos.find((p) => p.codigo.toUpperCase().startsWith(buscado + "-"));
-  if (variante) return { codigo, estado: "solo_variantes", url: variante.url, nombre: variante.nombre, imagen: variante.imagen, precio: variante.precio };
-  return { codigo, estado: "no_esta", url: "", nombre: "", imagen: "", precio: null };
-}
-
-export async function revisarCodigo(codigo: string, base: string): Promise<Resultado> {
-  const ctrl = new AbortController();
-  const corte = setTimeout(() => ctrl.abort(), ESPERA_MAX_MS);
-  try {
-    const r = await fetch(base + "/resultado-busqueda.htm?keywords=" + encodeURIComponent(codigo), {
-      signal: ctrl.signal, headers: { "User-Agent": "Cindy-Compras/1.0 (revision de catalogo)" },
-    });
-    if (!r.ok) throw new Error("la tienda respondió " + r.status);
-    // La tienda manda ISO-8859-1
-    const html = new TextDecoder("iso-8859-1").decode(await r.arrayBuffer());
-    if (!html.includes("Resultado B")) throw new Error("la página de búsqueda cambió o no cargó bien");
-    return clasificar(codigo, leerResultados(html));
-  } finally { clearTimeout(corte); }
-}
 
 // ---------- Lectura por API de Tiendanube (clave de solo lectura) ----------
 export type VarianteTN = { sku?: string | null; price?: string | number | null; promotional_price?: string | number | null; image_id?: number | null };
@@ -225,10 +152,131 @@ export async function revisarCodigoTN(codigo: string, cfg: ConfigTN, pedir: type
   }
 }
 
-// ¿La tarjeta trae una foto subida de verdad? Las fotos de producto viven en mods/html/fil/Model/Product/<id>/…;
-// cualquier otra cosa (imagen de relleno, vacío) no cuenta.
+// ---------- Lectura de la web pública de la tienda (Tiendanube): /search/?q=CODIGO ----------
+// Sirve cuando la función no tiene la clave de la API. Cada producto de la búsqueda es una tarjeta con
+// data-product-id y data-variants (JSON con el SKU, el precio, si se ve y la foto de cada variante).
+// OJO: la búsqueda pública muestra productos "parecidos" o destacados aunque el código no exista (buscar
+// NOEXISTE999 trae 12): por eso se compara el SKU entero, nunca "hubo resultados".
+export type VarianteWeb = { sku: string; precio: number | null; visible: boolean; imagen: string };
+export type TarjetaWeb = { id: string; nombre: string; url: string; imagen: string; variantes: VarianteWeb[] };
+
+const absoluta = (u: string, base: string) => (!u ? "" : u.startsWith("//") ? "https:" + u : u.startsWith("/") ? base + u : u);
+
+export function leerTarjetasWeb(html: string, base: string): TarjetaWeb[] {
+  const tarjetas: TarjetaWeb[] = [];
+  for (const trozo of html.split('data-product-id="').slice(1)) {
+    const id = (trozo.match(/^(\d+)"/) || [])[1];
+    if (!id) continue; // la plantilla vacía: data-product-id=""
+    const cuerpo = trozo.slice(0, 15000);
+    let variantes: VarianteWeb[] = [];
+    const crudo = (cuerpo.match(/data-variants="([^"]*)"/) || [])[1];
+    if (crudo) {
+      try {
+        variantes = (JSON.parse(decodificar(crudo)) as Record<string, unknown>[]).map((v) => {
+          const n = Number(v.has_promotional_price ? v.promotional_price_number : v.price_number);
+          return { sku: String(v.sku ?? "").trim(), precio: Number.isFinite(n) && n > 0 ? n : null, visible: v.is_visible !== false, imagen: absoluta(String(v.image_url ?? ""), base) };
+        });
+      } catch (_) { /* tarjeta sin variantes legibles: no se puede comparar el SKU */ }
+    }
+    tarjetas.push({
+      id,
+      nombre: decodificar((cuerpo.match(/\balt="([^"]+)"/) || [])[1] || ""),
+      url: absoluta((cuerpo.match(/href="([^"]*\/productos\/[^"]*)"/) || [])[1] || "", base),
+      imagen: variantes.find((v) => v.imagen)?.imagen || absoluta((cuerpo.match(/<img[^>]*\ssrc="([^"]+)"/) || [])[1] || "", base),
+      variantes,
+    });
+  }
+  return tarjetas;
+}
+
+// Misma regla de siempre, por SKU: idéntico = publicado; solo sus variantes (CODIGO-XXX) = solo_variantes.
+// El precio de la web es con IVA: se divide por el IVA como en la API.
+export function clasificarWeb(codigo: string, tarjetas: TarjetaWeb[], iva: number = IVA_TN): ResultadoTN {
+  const buscado = codigo.toUpperCase();
+  const sku = (v: VarianteWeb) => v.sku.toUpperCase();
+  const armar = (t: TarjetaWeb, v: VarianteWeb, estado: Resultado["estado"]): ResultadoTN => ({
+    codigo, estado, url: t.url, nombre: t.nombre, imagen: v.imagen || t.imagen,
+    precio: v.precio == null ? null : Math.round((v.precio / (iva > 0 ? iva : 1)) * 100) / 100, descripcionHtml: "",
+  });
+  for (const t of tarjetas) { const v = t.variantes.find((x) => x.visible && sku(x) === buscado); if (v) return armar(t, v, "publicado"); }
+  for (const t of tarjetas) { const v = t.variantes.find((x) => x.visible && sku(x).startsWith(buscado + "-")); if (v) return armar(t, v, "solo_variantes"); }
+  return { codigo, estado: "no_esta", url: "", nombre: "", imagen: "", precio: null, descripcionHtml: "" };
+}
+
+export async function revisarCodigoWeb(codigo: string, base: string, iva: number = IVA_TN, pedir: typeof fetch = fetch): Promise<ResultadoTN> {
+  const ctrl = new AbortController();
+  const corte = setTimeout(() => ctrl.abort(), ESPERA_MAX_MS);
+  try {
+    const r = await pedir(base + "/search/?q=" + encodeURIComponent(codigo), {
+      signal: ctrl.signal, headers: { "User-Agent": "Mozilla/5.0 (Cindy-Compras; revision de catalogo)", "Accept-Language": "es-AR" },
+    });
+    if (!r.ok) throw new Error("la tienda respondió " + r.status);
+    const html = await r.text();
+    if (!html.includes("</html>")) throw new Error("la página de búsqueda no cargó completa");
+    return clasificarWeb(codigo, leerTarjetasWeb(html, base), iva);
+  } finally { clearTimeout(corte); }
+}
+
+// ---------- Fotos y existencia en Odoo (API JSON-2, clave de solo lectura) ----------
+// Una persona puede tener la foto en Odoo (de ahí pasa a la tienda) aunque todavía no esté publicada. Se pregunta por
+// todos los códigos juntos (4 consultas por pedido, sin bajar ninguna imagen): "image_1920 != false" filtra en la base.
+//   existe   -> hay un producto con ese código (default_code)
+//   con_foto -> la variante o su plantilla tienen imagen
+//   en_tn    -> la plantilla ya está enlazada a Tiendanube (id_tn)
+export type ConfigOdoo = { url: string; clave: string };
+export type InfoOdoo = { existe: boolean; con_foto: boolean; en_tn: boolean };
+
+async function llamarOdoo(modelo: string, dominio: unknown[], campos: string[], cfg: ConfigOdoo, pedir: typeof fetch): Promise<Record<string, unknown>[]> {
+  const ctrl = new AbortController();
+  const corte = setTimeout(() => ctrl.abort(), ESPERA_MAX_MS);
+  try {
+    const r = await pedir(cfg.url.replace(/\/+$/, "") + "/json/2/" + modelo + "/search_read", {
+      method: "POST", signal: ctrl.signal,
+      headers: { Authorization: "bearer " + cfg.clave, "Content-Type": "application/json", "User-Agent": "Cindy-Compras (fotos en Odoo)" },
+      body: JSON.stringify({ domain: dominio, fields: campos, limit: 2000 }),
+    });
+    if (r.status === 401 || r.status === 403) throw new Error("Odoo rechazó la clave (revisá el secreto ODOO_API_KEY: puede haber vencido)");
+    if (!r.ok) throw new Error("Odoo respondió " + r.status);
+    const lista = await r.json();
+    if (!Array.isArray(lista)) throw new Error("Odoo devolvió algo inesperado");
+    return lista as Record<string, unknown>[];
+  } catch (e) {
+    if (e instanceof Error && e.name === "AbortError") throw new Error("Odoo tardó demasiado en responder");
+    throw e;
+  } finally { clearTimeout(corte); }
+}
+
+export async function consultarOdoo(codigos: string[], cfg: ConfigOdoo, pedir: typeof fetch = fetch): Promise<Map<string, InfoOdoo>> {
+  const salida = new Map<string, InfoOdoo>();
+  if (!codigos.length) return salida;
+  const variantes = await llamarOdoo("product.product", [["default_code", "in", codigos]], ["default_code", "product_tmpl_id"], cfg, pedir);
+  const plantillas = [...new Set(variantes.map((v) => (Array.isArray(v.product_tmpl_id) ? Number(v.product_tmpl_id[0]) : NaN)).filter(Number.isFinite))];
+  const [conFotoVariante, plantillasInfo, conFotoPlantilla] = await Promise.all([
+    llamarOdoo("product.product", [["default_code", "in", codigos], ["image_variant_1920", "!=", false]], ["default_code"], cfg, pedir),
+    plantillas.length ? llamarOdoo("product.template", [["id", "in", plantillas]], ["id", "id_tn"], cfg, pedir) : Promise.resolve([]),
+    plantillas.length ? llamarOdoo("product.template", [["id", "in", plantillas], ["image_1920", "!=", false]], ["id"], cfg, pedir) : Promise.resolve([]),
+  ]);
+  const fotoVariante = new Set(conFotoVariante.map((v) => String(v.default_code ?? "").toUpperCase()));
+  const fotoPlantilla = new Set(conFotoPlantilla.map((t) => Number(t.id)));
+  const enTn = new Set(plantillasInfo.filter((t) => t.id_tn).map((t) => Number(t.id)));
+  for (const v of variantes) {
+    const codigo = String(v.default_code ?? "").toUpperCase();
+    const tmpl = Array.isArray(v.product_tmpl_id) ? Number(v.product_tmpl_id[0]) : NaN;
+    const previo = salida.get(codigo);
+    // un código puede estar en más de un producto: alcanza con que uno tenga foto o esté en Tiendanube
+    salida.set(codigo, {
+      existe: true,
+      con_foto: !!previo?.con_foto || fotoVariante.has(codigo) || fotoPlantilla.has(tmpl),
+      en_tn: !!previo?.en_tn || enTn.has(tmpl),
+    });
+  }
+  return salida;
+}
+
+// ¿La tarjeta trae una foto subida de verdad? Las fotos de producto de Tiendanube viven en
+// https://dcdn-us.mitiendanube.com/stores/…/products/foto.jpg; cualquier otra cosa (relleno, vacío) no cuenta.
+// (También se acepta la ruta de la tienda anterior, …/Model/Product/<id>/foto.jpg, por si queda algún dato viejo.)
 export function tieneFotoReal(imagen: string): boolean {
-  // TiendaQuick: …/Model/Product/<id>/foto.jpg; Tiendanube: https://dcdn-us.mitiendanube.com/stores/…/products/foto.jpg
   return /(^|\/)Model\/Product\/\d+\/[^\/]+\.(jpe?g|png|webp|gif)$/i.test(imagen || "")
     || /^https:\/\/[a-z0-9.-]*mitiendanube\.com\/stores\/.+\.(jpe?g|png|webp|gif)(\?.*)?$/i.test(imagen || "");
 }
@@ -291,7 +339,7 @@ if (D && D.serve) {
       if (!service) throw new Error("La función no tiene la clave de servicio configurada");
       const tienda = (D.env.get("TIENDA_URL") || "https://www.cindymayorista.com.ar").replace(/\/+$/, "");
       const admin = createClient(url, service, { auth: { persistSession: false } });
-      // Con la clave de Tiendanube se lee por API; sin ella, la web de TiendaQuick como antes
+      // Con la clave de Tiendanube se lee por API; sin ella, la búsqueda pública de la tienda (/search/?q=)
       const tnToken = (D.env.get("TIENDANUBE_TOKEN") ?? "").trim(), tnTienda = (D.env.get("TIENDANUBE_STORE_ID") ?? "").trim();
       const ivaTN = Number(D.env.get("TIENDANUBE_IVA")); // opcional; por defecto 1,21
       const tn: ConfigTN | null = tnToken && tnTienda ? { token: tnToken, tiendaId: tnTienda, iva: ivaTN > 0 ? ivaTN : IVA_TN } : null;
@@ -318,24 +366,37 @@ if (D && D.serve) {
       const tope = conImagenes ? MAX_CODIGOS_IMAGENES : MAX_CODIGOS;
       if (codigos.length > tope) return respuesta({ error: "Como mucho " + tope + " códigos por pedido" }, 400);
 
+      // Fotos en Odoo (opcional): con el secreto ODOO_API_KEY se pregunta por todos los códigos juntos. Si Odoo falla,
+      // la revisión sigue sin eso y cada resultado lo avisa en odoo_error.
+      const odooClave = (D.env.get("ODOO_API_KEY") ?? "").trim();
+      const odooCfg: ConfigOdoo | null = odooClave ? { url: (D.env.get("ODOO_URL") || "https://cindymayorista.odoo.com").trim(), clave: odooClave } : null;
+      let odoo: Map<string, InfoOdoo> | null = null, odooError = "";
+      const cargarOdoo = async () => {
+        if (!odooCfg) return;
+        try { odoo = await consultarOdoo(codigos, odooCfg); } catch (e) { odoo = null; odooError = e instanceof Error ? e.message : String(e); }
+      };
+      const iva = tn ? tn.iva ?? IVA_TN : (Number(D.env.get("TIENDANUBE_IVA")) > 0 ? Number(D.env.get("TIENDANUBE_IVA")) : IVA_TN);
+
       const revisar = async (codigo: string) => {
         try {
-          const { descripcionHtml = "", ...r } = tn ? await revisarCodigoTN(codigo, tn) : { ...(await revisarCodigo(codigo, tienda)), descripcionHtml: "" };
+          const { descripcionHtml = "", ...r } = tn ? await revisarCodigoTN(codigo, tn) : await revisarCodigoWeb(codigo, tienda, iva);
           const { error } = await admin.from("articulos").update({
             web_estado: r.estado, web_revisado_en: new Date().toISOString(), web_url: r.url, web_nombre: r.nombre,
           }).eq("codigo", codigo);
           if (error) throw error;
           // Descripción: se toma de la ficha del producto y solo se guarda si el artículo todavía no tiene una
           // (nunca pisa lo escrito en el programa). Si falla, la revisión igual vale.
-          let extra: { descripcion?: string; descripcion_guardada?: boolean; foto_marcada?: boolean } = {};
-          // Foto: si la ficha publicada trae una imagen real, queda registrada en el artículo (casilla "Foto")
-          // para no volver a comprobar si tiene imagen. Solo agrega: nunca desmarca una que ya estaba.
-          if (r.estado === "publicado" && tieneFotoReal(r.imagen)) {
+          let extra: { descripcion?: string; descripcion_guardada?: boolean; foto_marcada?: boolean; odoo?: InfoOdoo | null; odoo_error?: string } = {};
+          const infoOdoo = odoo ? (odoo as Map<string, InfoOdoo>).get(codigo.toUpperCase()) ?? { existe: false, con_foto: false, en_tn: false } : null;
+          if (odooCfg) extra = { odoo: infoOdoo, ...(odooError ? { odoo_error: odooError } : {}) };
+          // Foto: si la ficha publicada trae una imagen real, o Odoo tiene imagen del producto, queda registrada en el
+          // artículo (casilla "Foto") para no volver a comprobar si tiene imagen. Solo agrega: nunca desmarca una que ya estaba.
+          if ((r.estado === "publicado" && tieneFotoReal(r.imagen)) || (infoOdoo && infoOdoo.con_foto)) {
             const { data, error: errFoto } = await admin.from("articulos").update({ foto: true }).eq("codigo", codigo).eq("foto", false).select("codigo");
             if (!errFoto && data && data.length) extra.foto_marcada = true;
           }
           if (r.estado === "publicado" && r.url) {
-            const desc = tn ? limpiarDescripcion(descripcionHtml) : await bajarDescripcion(r.url, tienda);
+            const desc = limpiarDescripcion(descripcionHtml); // solo la API trae la descripción (la web la arma con JavaScript)
             if (desc) {
               const { data, error: errDesc } = await admin.from("articulos").update({ descripcion_web: desc })
                 .eq("codigo", codigo).eq("descripcion_web", "").select("codigo");
@@ -352,6 +413,7 @@ if (D && D.serve) {
       };
 
       if (!(req.headers.get("Accept") ?? "").includes("text/event-stream")) {
+        await cargarOdoo();
         return respuesta({ resultados: await enTandas(codigos, EN_PARALELO, revisar) });
       }
       // SSE: cada resultado sale apenas está; si la página corta (botón Detener), no se revisa el resto
@@ -361,6 +423,7 @@ if (D && D.serve) {
         async start(ctrl) {
           const enviar = (texto: string) => { if (!cortado) try { ctrl.enqueue(enc.encode(texto)); } catch { cortado = true; } };
           enviar(": revisando\n\n");
+          await cargarOdoo();
           await enTandas(codigos, EN_PARALELO, async (codigo) => {
             if (cortado) return null;
             const r = await revisar(codigo);

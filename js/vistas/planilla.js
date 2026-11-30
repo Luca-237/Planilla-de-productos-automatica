@@ -745,6 +745,7 @@
     boton.title = "Detener la revisión (lo ya revisado queda guardado)";
     const cuenta = { publicado: 0, solo_variantes: 0, no_esta: 0, error: 0 };
     let hechos = 0, descripciones = 0, fotos = 0;
+    const odoo = { revisados: 0, conFoto: 0, sinFoto: 0, noExiste: 0, error: "" }; // lo que dice Odoo sobre las fotos
     const total = codigos.length, lotes = Math.ceil(total / lote);
     const caja = $("planilla-progreso"), pista = $("progreso-pista"), barra = $("progreso-barra");
     caja.hidden = false; caja.classList.remove("termino");
@@ -768,6 +769,8 @@
             cuenta[r.estado] = (cuenta[r.estado] || 0) + 1;
             if (r.descripcion_guardada) descripciones++;
             if (r.foto_marcada) fotos++;
+            if (r.odoo) { odoo.revisados++; if (r.odoo.con_foto) odoo.conFoto++; else if (r.odoo.existe) odoo.sinFoto++; else odoo.noExiste++; }
+            if (r.odoo_error) odoo.error = r.odoo_error;
             if (r.estado !== "error") { aplicarWeb([r]); refrescarCeldas([r.codigo], colsWeb(r)); }
             avance();
           },
@@ -794,6 +797,8 @@
     if (!hechos) return;
     const partes = [`${fmtNum(cuenta.publicado)} en la web`, `${fmtNum(cuenta.solo_variantes)} por variantes`, `${fmtNum(cuenta.no_esta)} no están`];
     if (fotos) partes.push(`${fmtNum(fotos)} con foto registrada`);
+    if (odoo.revisados) partes.push(`en Odoo: ${fmtNum(odoo.conFoto)} con foto, ${fmtNum(odoo.sinFoto)} sin foto, ${fmtNum(odoo.noExiste)} no existen`);
+    if (odoo.error) partes.push(`Odoo no respondió (${odoo.error}): se revisó sin mirar las fotos de Odoo`);
     if (descripciones) partes.push(`${fmtNum(descripciones)} descripciones traídas de la web (sin marcar "Descripción OK")`);
     if (cuenta.error) partes.push(`${fmtNum(cuenta.error)} sin respuesta de la tienda (quedan como estaban)`);
     const cortada = hechos < codigos.length ? `Revisión detenida: ${fmtNum(hechos)} de ${fmtNum(codigos.length)}` : `Revisados ${fmtNum(hechos)}`;
