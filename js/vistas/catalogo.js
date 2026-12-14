@@ -31,7 +31,7 @@
     try { return JSON.parse(localStorage.getItem(PREF)) || {}; } catch (e) { return {}; }
   }
   function guardarPref() {
-    try { localStorage.setItem(PREF, JSON.stringify({ mostrarPrecio: $("cat-precio").checked, mostrarIva: $("cat-iva").checked })); } catch (e) {}
+    try { localStorage.setItem(PREF, JSON.stringify({ mostrarPrecio: $("cat-precio").checked, mostrarIva: $("cat-iva").checked, mostrarBoton: $("cat-boton").checked })); } catch (e) {}
   }
 
   // ---------- Librerías (se bajan solo al armar un catálogo) ----------
@@ -176,6 +176,7 @@
     con(i => !i.foto, "Sin foto (sale el recuadro vacío)");
     if (conPrecio) con(i => i.precio == null, "Sin precio (la tarjeta sale sin la píldora negra)");
     con(i => !String(i.nombre).trim(), "Sin nombre");
+    if ($("cat-boton").checked) con(i => !/^https?:\/\//i.test(String(i.url || "")), "Sin enlace a la página (sale sin el botón \"Ver en la web\")");
     con(i => String(i.nombre).length > NOMBRE_LARGO, "Nombre muy largo (se corta o pisa la foto)");
     return lista;
   }
@@ -216,7 +217,7 @@
     const base = ($("cat-titulo").value || "Catálogo de ingresos").normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "");
     return `${base || "catalogo"}-${R.util.hoy()}.${ext}`;
   };
-  const opciones = () => ({ mostrarPrecio: $("cat-precio").checked, mostrarIva: $("cat-iva").checked });
+  const opciones = () => ({ mostrarPrecio: $("cat-precio").checked, mostrarIva: $("cat-iva").checked, mostrarBoton: $("cat-boton").checked, titulo: $("cat-titulo").value });
 
   async function descargar(tipo) {
     const boton = $(tipo === "pdf" ? "cat-pdf" : "cat-pptx"), dentro = items.filter(enPagina);
@@ -248,6 +249,7 @@
     const p = leerPref();
     $("cat-precio").checked = p.mostrarPrecio !== false;
     $("cat-iva").checked = p.mostrarIva !== false;
+    $("cat-boton").checked = p.mostrarBoton !== false;
     $("cat-titulo").value = $("cat-titulo").value || "Catálogo de ingresos";
     $("cat-progreso").hidden = true;
     $("cat-vista").hidden = true;
@@ -267,6 +269,7 @@
     });
     $("cat-precio").addEventListener("change", () => { guardarPref(); pintarProblemas(); programarVista(); });
     $("cat-iva").addEventListener("change", () => { guardarPref(); programarVista(); });
+    $("cat-boton").addEventListener("change", () => { guardarPref(); pintarProblemas(); programarVista(); });
     $("cat-pdf").addEventListener("click", () => descargar("pdf"));
     $("cat-pptx").addEventListener("click", () => descargar("pptx"));
     $("dlg-catalogo").addEventListener("close", () => { if (busqueda) busqueda.abort(); clearTimeout(esperaVista); soltarVista(); });

@@ -11,10 +11,25 @@ const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJA
 const articulo = (n, extra = {}) => ({ codigo: String(855000 + n), nombre: 'BROCHE TRENDY ' + n, precio: 1200 + n, foto: PNG, fotoAncho: 400, fotoAlto: 300, fotoFormato: 'PNG', ...extra });
 const lista = n => Array.from({ length: n }, (_, i) => articulo(i + 1));
 
-test('precio: "$ 1,200" con coma de miles, como el catálogo de Manager', () => {
-  assert.equal(F.textoPrecio(1200), '$ 1,200');
-  assert.equal(F.textoPrecio(16999), '$ 16,999');
-  assert.equal(F.textoPrecio(1250.4), '$ 1,250');
+test('precio: "$ 1.200" con punto de miles (pesos argentinos)', () => {
+  assert.equal(F.textoPrecio(1200), '$ 1.200');
+  assert.equal(F.textoPrecio(16999), '$ 16.999');
+  assert.equal(F.textoPrecio(1250.4), '$ 1.250');
+  assert.equal(F.textoPrecio(999), '$ 999');
+  assert.equal(F.textoPrecio(1250000), '$ 1.250.000');
+});
+
+test('nombre: de MAYÚSCULAS a Tipo Título, sin tocar medidas ni siglas', () => {
+  assert.equal(F.nombreLindo('CARPETA ESCOLAR 3X40 LAS GUERRERAS K-POP MOOVING'), 'Carpeta Escolar 3X40 Las Guerreras K-Pop Mooving');
+  assert.equal(F.nombreLindo('MOCHILA DE VIAJE PVC CON USB'), 'Mochila de Viaje PVC con USB');
+  assert.equal(F.nombreLindo('Mochila escrita a mano'), 'Mochila escrita a mano');
+});
+
+test('título de la hoja: sale del nombre del archivo', () => {
+  assert.equal(F.tituloHoja('Catálogo de ingresos Mooving'), 'Mooving');
+  assert.equal(F.tituloHoja('Catalogo de ingresos - Bagcherry'), 'Bagcherry');
+  assert.equal(F.tituloHoja('Catálogo de ingresos'), 'Nuevos ingresos');
+  assert.equal(F.tituloHoja('Escolar 2027'), 'Escolar 2027');
 });
 
 test('4 tarjetas por hoja: la cantidad de hojas', () => {
@@ -48,28 +63,44 @@ async function diapositivas(items, opciones) {
 }
 
 test('PowerPoint: una diapositiva A4 vertical por hoja, con textos editables', async () => {
-  const { xml, presentacion } = await diapositivas(lista(5));
+  const { xml, presentacion } = await diapositivas(lista(5), { titulo: 'Catálogo de ingresos Pruebas' });
   assert.equal(xml.length, 2);
   // 210 × 297 mm en EMU (1 mm = 36000)
   assert.match(presentacion, /<p:sldSz cx="7560000" cy="10692000"/);
-  assert.match(xml[0], /CÓD\. 855001/);
-  assert.match(xml[0], /BROCHE TRENDY 1/);
-  assert.match(xml[0], /\$ 1,201/);
-  assert.match(xml[0], /\+IVA/);
-  assert.match(xml[1], /CÓD\. 855005/);
-  assert.equal((xml[0].match(/<p:pic>/g) || []).length, 4, 'una foto por tarjeta');
+  assert.match(xml[0], /CÓD\.<\/a:t>/);
+  assert.match(xml[0], />855001</);
+  assert.match(xml[0], /Broche Trendy 1/);
+  assert.match(xml[0], /Pruebas/);
+  assert.match(xml[0], /\$ 1\.201/);
+  assert.match(xml[0], /\+ IVA/);
+  assert.match(xml[1], />855005</);
+  assert.equal((xml[0].match(/<p:pic>/g) || []).length, 5, 'una foto por tarjeta + el logo');
 });
 
-test('PowerPoint: sin precio no pone píldora ni "+IVA", y sin foto avisa', async () => {
+test('PowerPoint: sin precio no pone píldora ni "+ IVA", y sin foto avisa', async () => {
   const { xml } = await diapositivas([articulo(1, { foto: null, fotoAncho: 0, fotoAlto: 0 })], { mostrarPrecio: false });
-  assert.doesNotMatch(xml[0], /\+IVA/);
-  assert.doesNotMatch(xml[0], /\$ 1,/);
+  assert.doesNotMatch(xml[0], /\+ IVA/);
+  assert.doesNotMatch(xml[0], /\$ 1\./);
   assert.match(xml[0], /Sin foto/);
-  assert.equal((xml[0].match(/<p:pic>/g) || []).length, 0);
+  assert.equal((xml[0].match(/<p:pic>/g) || []).length, 1, 'solo el logo');
 });
 
-test('PowerPoint: sin "+IVA" cuando se desactiva', async () => {
+test('PowerPoint: sin "+ IVA" cuando se desactiva', async () => {
   const { xml } = await diapositivas(lista(1), { mostrarIva: false });
-  assert.match(xml[0], /\$ 1,201/);
-  assert.doesNotMatch(xml[0], /\+IVA/);
+  assert.match(xml[0], /\$ 1\.201/);
+  assert.doesNotMatch(xml[0], /\+ IVA/);
+});
+
+test('botón "Ver en la web": enlace en el PDF y en el PowerPoint, solo si hay url', async () => {
+  const url = 'https://www.cindymayorista.com.ar/productos/broche-trendy-1/';
+  const items = [articulo(1, { url }), articulo(2, { url: '' })];
+  const pdf = Buffer.from(F.crearPDF(jsPDF, items).output('arraybuffer')).toString('latin1');
+  assert.equal((pdf.match(/\/URI \(https:\/\/www\.cindymayorista\.com\.ar\/productos\/broche-trendy-1\/\)/g) || []).length, 2, 'botón + foto');
+  const sinBoton = Buffer.from(F.crearPDF(jsPDF, items, { mostrarBoton: false }).output('arraybuffer')).toString('latin1');
+  assert.doesNotMatch(sinBoton, /\/URI/);
+  const { xml } = await diapositivas(items);
+  assert.equal((xml[0].match(/VER EN LA WEB/g) || []).length, 1, 'solo el que tiene url');
+  assert.equal((xml[0].match(/<a:hlinkClick /g) || []).length, 2, 'botón + foto');
+  const { xml: x2 } = await diapositivas(items, { mostrarBoton: false });
+  assert.doesNotMatch(x2[0], /VER EN LA WEB|hlinkClick/);
 });
