@@ -104,3 +104,10 @@ test('botón "Ver en la web": enlace en el PDF y en el PowerPoint, solo si hay u
   const { xml: x2 } = await diapositivas(items, { mostrarBoton: false });
   assert.doesNotMatch(x2[0], /VER EN LA WEB|hlinkClick/);
 });
+
+test('barra de avance del encabezado: crece en cada hoja y llena la última', () => {
+  const total = 186; // ancho útil de la hoja (210 - 2 × 12)
+  assert.equal(F.anchoAvance(0, 1), total);
+  assert.deepEqual([0, 1, 2, 3, 4].map(h => Math.round(F.anchoAvance(h, 5) * 10) / 10), [37.2, 74.4, 111.6, 148.8, 186]);
+  assert.equal(F.anchoAvance(0, 40), 18, 'nunca menos de 18 mm');
+});
